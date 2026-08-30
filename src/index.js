@@ -1,5 +1,8 @@
 const fs = require('fs/promises')
 const path = require('path')
+const cheerio = require('cheerio')
+
+const BASE_URL = 'https://books.toscrape.com/catalogue/category/books/mystery_3/index.html'
 
 async function getRobotsText(){
     const url = 'https://books.toscrape.com/robots.txt'
@@ -27,15 +30,14 @@ async function getRobotsText(){
 
 getRobotsText()
 
-async function getCatPage(){
-    const url = 'https://books.toscrape.com/catalogue/category/books/science-fiction_16/index.html'
-    const cachePath = path.join('cache', 'catalogue-page-1.html')
+async function fetchPage(url, cacheFileName){
+    const cachePath = path.join('cache', cacheFileName)
 
-    try {
+    try{
         const cached = await fs.readFile(cachePath, 'utf-8')
-        console.log('CACHE HIT')
-        console.log(`Size: ${Buffer.byteLength(cached, 'utf-8')} bytes`)
-        return cached
+        console.log(`[cache] ${cacheFileName} - ${Buffer.byteLength(cached, 'utf-8')} bytes`)
+        return {html: cached, fromCache: true}
+
     } catch {
 
     }
@@ -43,32 +45,56 @@ async function getCatPage(){
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), 5000)
 
-    try {
-        const response = await fetch(url, {
-            headers: {
-                'User-Agent': 'FlyRankInternshipA9/1.0 (+https://github.com/ayolaww/scraper)'
-            }, 
-            signal: controller.signal
-        })
+    const response = await fetch(url, {
+        headers: {
+            'User-Agent': 'FlyRankInternshipA9/1.0 (+https://github.com/AyoLaww/scraper)'
+        },
+        signal: controller.signal
+    })
+    clearTimeout(timeoutId)
 
-        clearTimeout(timeoutId)
-
-        if (response.status !== 200){
-            throw new Error(`Failed fetch. Status: ${response.status}`)
-        }
-
-        const html = await response.text()
-
-        await fs.mkdir('cache', {recursive: true})
-        await fs.writeFile(cachePath, html, 'utf8')
-        console.log('FETCH')
-        console.log(`Size: ${Buffer.byteLength(html, 'utf-8')} bytes`)
-
-        return html 
-    } catch (err) {
-        clearTimeout(timeoutId)
-        console.error('Request failed: ', err.message)
+    if(response.status !== 200){
+        throw new Error(`Failed fetch. Status: ${response.status} for ${url}`)
     }
+
+    const html = await response.text()
+    console.log(`[network] ${cacheFileName} - ${Buffer.byteLength(html, 'utf-8')} bytes`)
+
+    await fs.mkdir('cache', {recursive: true})
+    await fs.writeFile(cachePath, html, 'utf-8')
+
+    return {html, fromCache: false}
+
 }
 
-getCatPage()
+async function crawlCat(){
+    const allLinks = new Set()
+    let pageUrl = BASE_URL
+    let pageNum = 1
+
+    while (pageUrl) {
+        const cacheFileName = `catalogue-page-${pageNum}.html`
+        const {html, fromCache} = await fetchPage(pageUrl, cacheFileName)
+
+        if(!fromCache){
+            await new Promise(resolve => setTimeout(resolve, 500))
+        }
+
+        const $ = cheerio.load(html)
+
+        $('article.product_pod h3 a').each((_, el) => {
+            const href = $(el).attr('href')
+            const absoluteUrl = new URL(href, pageUrl).href
+            allLinks.add(absoluteUrl)
+        })
+
+        const nextHref = $('li.next a').attr('href')
+        pageUrl = nextHref ? new URL(nextHref, pageUrl).href : null
+        pageNum++
+    }
+
+    console.log(`catalogue_pages=${pageNum - 1} discovered=${allLinks.size} unique_urls=${allLinks.size}`)
+    return [...allLinks]
+}
+
+crawlCat()
