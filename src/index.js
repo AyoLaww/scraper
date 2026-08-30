@@ -1,36 +1,48 @@
 const fs = require('fs/promises')
 const path = require('path')
 const cheerio = require('cheerio')
+const { z } = require('zod')
 
 const BaseUrl = 'https://books.toscrape.com/catalogue/category/books/mystery_3/index.html'
 const userAgent = 'FlyRankInternshipA9/1.0 (+https://github.com/ayolaww/scraper)'
 const delayMs = 500
 
+const BookRecordSchema = z.object({
+    title: z.string().min(1),
+    product_url: z.string().url(),
+    price_text: z.string(),
+    price_gbp: z.number(),
+    availability_text: z.string(),
+    rating_text: z.string().nullable(),
+    description: z.string().nullable(),
+    source_page: z.string().url(),
+    fetched_at: z.string().datetime()
+})
+
+function parsePrice(priceText) {
+    // "£51.77" -> 51.77 — strip everything that isn't a digit or a dot
+    const numeric = priceText.replace(/[^0-9.]/g, '')
+    const value = parseFloat(numeric)
+    return Number.isNaN(value) ? null : value
+}
+
 async function getRobotsText(){
     const url = 'https://books.toscrape.com/robots.txt'
-
     try{
         const response = await fetch(url)
-
         if (response.status == 404){
               console.log("No robots found")
-              return  
-        } 
-
+              return
+        }
         if(!response.ok){
             throw new Error(`HTTP error! Status: ${response.status}`)
-            
-        } 
-
+        }
         const data = await response.json()
         console.log('Success:', data )
     } catch (err){
         console.error('fetch failed:', err)
-
-    }   
+    }
 }
-
-getRobotsText()
 
 async function fetchPage(url, cacheFilename) {
     const cachePath = path.join('cache', cacheFilename)
@@ -65,9 +77,8 @@ async function fetchPage(url, cacheFilename) {
     return { html, fromCache: false }
 }
 
-
 async function crawlCatalogue() {
-    const linkMap = new Map() 
+    const linkMap = new Map()
     let pageUrl = BaseUrl
     let pageNum = 1
 
@@ -101,7 +112,8 @@ async function crawlCatalogue() {
 }
 
 async function scrapeBookPage(bookUrl, sourcePage) {
-    const slug = bookUrl.split('/').filter(Boolean).pop()
+    const parts = bookUrl.split('/').filter(Boolean)
+    const slug = parts[parts.length - 2]
     const cacheFilename = `book-${slug}.html`
 
     const { html, fromCache } = await fetchPage(bookUrl, cacheFilename)
@@ -115,6 +127,7 @@ async function scrapeBookPage(bookUrl, sourcePage) {
 
     const title = product.find('.product_main h1').text().trim()
     const priceText = product.find('.product_main .price_color').text().trim()
+    const priceGbp = parsePrice(priceText)
     const availabilityText = product.find('.product_main .availability').text().trim()
 
     const ratingClass = product.find('.product_main p.star-rating').attr('class') || ''
@@ -127,6 +140,7 @@ async function scrapeBookPage(bookUrl, sourcePage) {
         title,
         product_url: bookUrl,
         price_text: priceText,
+        price_gbp: priceGbp,
         availability_text: availabilityText,
         rating_text: ratingText,
         description,
@@ -137,20 +151,56 @@ async function scrapeBookPage(bookUrl, sourcePage) {
 
 async function scrapeAllBooks(bookLinksWithSource) {
     const records = []
-
     for (const { url, sourcePage } of bookLinksWithSource) {
         const record = await scrapeBookPage(url, sourcePage)
         records.push(record)
     }
-
     return records
 }
 
+function validateAndSplit(records) {
+    const byUrl = new Map()
+    for (const record of records) {
+        byUrl.set(record.product_url, record) 
+    }
+
+    const good = []
+    const errors = []
+
+    for (const record of byUrl.values()) {
+        const result = BookRecordSchema.safeParse(record)
+        if (result.success) {
+            good.push(result.data)
+        } else {
+            errors.push({
+                record,
+                reason: result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ')
+            })
+        }
+    }
+
+    return { good, errors }
+}
+
+async function writeOutput(good, errors) {
+    await fs.mkdir('output', { recursive: true })
+
+    await fs.writeFile('output/books.json', JSON.stringify(good, null, 2), 'utf-8')
+    await fs.writeFile('errors.json', JSON.stringify(errors, null, 2), 'utf-8')
+
+    console.log(`books_written=${good.length} errors_written=${errors.length}`)
+}
+
 async function main() {
+    await getRobotsText()
+
     const bookLinks = await crawlCatalogue()
     const records = await scrapeAllBooks(bookLinks)
+    const { good, errors } = validateAndSplit(records)
 
-    console.log(JSON.stringify(records[0], null, 2))
+    await writeOutput(good, errors)
+
+    console.log(JSON.stringify(good[0], null, 2))
     console.log(`detail_pages=${records.length}`)
 }
 
