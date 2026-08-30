@@ -6,6 +6,9 @@ const { z } = require('zod')
 const BaseUrl = 'https://books.toscrape.com/catalogue/category/books/mystery_3/index.html'
 const userAgent = 'FlyRankInternshipA9/1.0 (+https://github.com/ayolaww/scraper)'
 const delayMs = 500
+const retryDelayMs = 1000
+
+const TEST_INJECT_FAKE_URL = true
 
 const BookRecordSchema = z.object({
     title: z.string().min(1),
@@ -20,10 +23,16 @@ const BookRecordSchema = z.object({
 })
 
 function parsePrice(priceText) {
-    // "£51.77" -> 51.77 — strip everything that isn't a digit or a dot
     const numeric = priceText.replace(/[^0-9.]/g, '')
     const value = parseFloat(numeric)
     return Number.isNaN(value) ? null : value
+}
+
+class FetchError extends Error {
+    constructor(message, kind) {
+        super(message)
+        this.kind = kind
+    }
 }
 
 async function getRobotsText(){
@@ -37,54 +46,87 @@ async function getRobotsText(){
         if(!response.ok){
             throw new Error(`HTTP error! Status: ${response.status}`)
         }
-        const data = await response.json()
-        console.log('Success:', data )
+        const data = await response.text() // was .json() — robots.txt is plain text
+        console.log(`robots.txt loaded — ${data.length} chars`)
     } catch (err){
         console.error('fetch failed:', err)
     }
 }
 
-async function fetchPage(url, cacheFilename) {
+async function attemptFetch(url) {
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 5000)
+
+    try {
+        const response = await fetch(url, {
+            headers: { 'User-Agent': userAgent },
+            signal: controller.signal
+        })
+        clearTimeout(timeoutId)
+
+        if (response.status === 404) throw new FetchError(`404 for ${url}`, 'not_found')
+        if (response.status === 403) throw new FetchError(`403 for ${url}`, 'forbidden')
+        if (response.status >= 500) throw new FetchError(`Server error ${response.status} for ${url}`, 'server_error')
+        if (!response.ok) throw new FetchError(`Unexpected status ${response.status} for ${url}`, 'other')
+
+        return response
+    } catch (err) {
+        clearTimeout(timeoutId)
+        if (err.name === 'AbortError') throw new FetchError(`Timeout for ${url}`, 'timeout')
+        throw err
+    }
+}
+
+async function fetchPage(url, cacheFilename, stats) {
     const cachePath = path.join('cache', cacheFilename)
 
     try {
         const cached = await fs.readFile(cachePath, 'utf-8')
         console.log(`CACHE HIT ${cacheFilename} - ${Buffer.byteLength(cached, 'utf-8')} bytes`)
+        stats.cacheHits++
         return { html: cached, fromCache: true }
     } catch {
-        
+        // not cached — fall through to network
     }
 
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 5000)
+    const RETRYABLE = new Set(['timeout', 'server_error'])
+    let lastErr
 
-    const response = await fetch(url, {
-        headers: { 'User-Agent': userAgent },
-        signal: controller.signal
-    })
-    clearTimeout(timeoutId)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const response = await attemptFetch(url)
+            const html = await response.text()
+            console.log(`FETCH ${cacheFilename} — ${Buffer.byteLength(html, 'utf-8')} bytes`)
+            stats.pagesFetched++
 
-    if (response.status !== 200) {
-        throw new Error(`Failed fetch. Status ${response.status} for ${url}`)
+            await fs.mkdir('cache', { recursive: true })
+            await fs.writeFile(cachePath, html, 'utf-8')
+
+            return { html, fromCache: false }
+        } catch (err) {
+            lastErr = err
+            const kind = err.kind || 'other'
+            const canRetry = attempt === 1 && RETRYABLE.has(kind)
+            if (canRetry) {
+                console.log(`Retrying after ${kind}: ${url}`)
+                await new Promise(resolve => setTimeout(resolve, retryDelayMs))
+                continue
+            }
+            break
+        }
     }
 
-    const html = await response.text()
-    console.log(`FETCH ${cacheFilename} — ${Buffer.byteLength(html, 'utf-8')} bytes`)
-
-    await fs.mkdir('cache', { recursive: true })
-    await fs.writeFile(cachePath, html, 'utf-8')
-
-    return { html, fromCache: false }
+    throw lastErr
 }
 
-async function crawlCatalogue() {
+async function crawlCatalogue(stats) {
     const linkMap = new Map()
     let pageUrl = BaseUrl
     let pageNum = 1
 
     while (pageUrl) {
         const cacheFilename = `catalogue-page-${pageNum}.html`
-        const { html, fromCache } = await fetchPage(pageUrl, cacheFilename)
+        const { html, fromCache } = await fetchPage(pageUrl, cacheFilename, stats)
 
         if (!fromCache) {
             await new Promise(resolve => setTimeout(resolve, delayMs))
@@ -111,12 +153,12 @@ async function crawlCatalogue() {
     return [...linkMap.entries()].map(([url, sourcePage]) => ({ url, sourcePage }))
 }
 
-async function scrapeBookPage(bookUrl, sourcePage) {
+async function scrapeBookPage(bookUrl, sourcePage, stats) {
     const parts = bookUrl.split('/').filter(Boolean)
     const slug = parts[parts.length - 2]
     const cacheFilename = `book-${slug}.html`
 
-    const { html, fromCache } = await fetchPage(bookUrl, cacheFilename)
+    const { html, fromCache } = await fetchPage(bookUrl, cacheFilename, stats)
 
     if (!fromCache) {
         await new Promise(resolve => setTimeout(resolve, delayMs))
@@ -149,19 +191,26 @@ async function scrapeBookPage(bookUrl, sourcePage) {
     }
 }
 
-async function scrapeAllBooks(bookLinksWithSource) {
+async function scrapeAllBooks(bookLinksWithSource, stats) {
     const records = []
+
     for (const { url, sourcePage } of bookLinksWithSource) {
-        const record = await scrapeBookPage(url, sourcePage)
-        records.push(record)
+        try {
+            const record = await scrapeBookPage(url, sourcePage, stats)
+            records.push(record)
+        } catch (err) {
+            console.error(`SKIPPED ${url} — ${err.message}`)
+            stats.failedPages.push({ url, reason: err.message })
+        }
     }
+
     return records
 }
 
 function validateAndSplit(records) {
     const byUrl = new Map()
     for (const record of records) {
-        byUrl.set(record.product_url, record) 
+        byUrl.set(record.product_url, record)
     }
 
     const good = []
@@ -184,21 +233,54 @@ function validateAndSplit(records) {
 
 async function writeOutput(good, errors) {
     await fs.mkdir('output', { recursive: true })
-
     await fs.writeFile('output/books.json', JSON.stringify(good, null, 2), 'utf-8')
     await fs.writeFile('errors.json', JSON.stringify(errors, null, 2), 'utf-8')
-
     console.log(`books_written=${good.length} errors_written=${errors.length}`)
 }
 
+async function writeRunReport(stats, validCount, invalidCount) {
+    const durationMs = Date.now() - stats.startTime.getTime()
+
+    const report = {
+        start_time: stats.startTime.toISOString(),
+        duration_ms: durationMs,
+        pages_fetched: stats.pagesFetched,
+        cache_hits: stats.cacheHits,
+        valid_records: validCount,
+        invalid_records: invalidCount,
+        failed_pages: stats.failedPages.length,
+        failed_page_details: stats.failedPages
+    }
+
+    await fs.mkdir('output', { recursive: true })
+    await fs.writeFile('output/run-report.json', JSON.stringify(report, null, 2), 'utf-8')
+    console.log(`failed_pages=${stats.failedPages.length}`)
+}
+
 async function main() {
+    const stats = {
+        startTime: new Date(),
+        pagesFetched: 0,
+        cacheHits: 0,
+        failedPages: []
+    }
+
     await getRobotsText()
 
-    const bookLinks = await crawlCatalogue()
-    const records = await scrapeAllBooks(bookLinks)
+    const bookLinks = await crawlCatalogue(stats)
+
+    if (TEST_INJECT_FAKE_URL) {
+        bookLinks.push({
+            url: 'https://books.toscrape.com/catalogue/this-book-does-not-exist_9999/index.html',
+            sourcePage: BaseUrl
+        })
+    }
+
+    const records = await scrapeAllBooks(bookLinks, stats)
     const { good, errors } = validateAndSplit(records)
 
     await writeOutput(good, errors)
+    await writeRunReport(stats, good.length, errors.length)
 
     console.log(JSON.stringify(good[0], null, 2))
     console.log(`detail_pages=${records.length}`)
